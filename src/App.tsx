@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AudioLines,
   FileText,
   Film,
   FolderArchive,
@@ -19,13 +20,14 @@ import {
 import { VoiceBridgeView } from "./components/VoiceBridgeView";
 import { KhmerListeningView } from "./components/KhmerListeningView";
 import { SongMixerView } from "./components/SongMixerView";
+import { PhraseStudioView } from "./components/PhraseStudioView";
 import { ScriptWorkbenchView } from "./components/ScriptWorkbenchView";
 import { StoryboardBuilderView } from "./components/StoryboardBuilderView";
 import { MergedKitView } from "./components/MergedKitView";
 import { buildMergedZipBlob } from "./utils/mergedTemplates";
 import type { SessionVocalClip } from "./utils/ttsClient";
 
-type StudioSection = "voices" | "listen" | "mixer" | "script" | "storyboard" | "kit";
+type StudioSection = "voices" | "listen" | "phrases" | "mixer" | "script" | "storyboard" | "kit";
 
 const NAV_ITEMS: {
   id: StudioSection;
@@ -44,6 +46,12 @@ const NAV_ITEMS: {
     label: "ស្តាប់ភាសាខ្មែរ",
     sublabel: "Khmer Listening Test",
     icon: Volume2,
+  },
+  {
+    id: "phrases",
+    label: "ស្តាប់ & បំបែកឃ្លា",
+    sublabel: "Audio & Text Phrase Split",
+    icon: AudioLines,
   },
   {
     id: "mixer",
@@ -79,6 +87,11 @@ export default function App() {
   const [clonedSamples, setClonedSamples] = useState<Record<string, string>>({});
   const [sharedVocals, setSharedVocals] = useState<SessionVocalClip[]>([]);
   const [mixerVocalId, setMixerVocalId] = useState<string | null>(null);
+  const [incomingMixerLyrics, setIncomingMixerLyrics] = useState<{
+    text: string;
+    title?: string;
+    version: number;
+  } | null>(null);
   const [project, setProject] = useState<StoryboardProject>(DEFAULT_STORYBOARD);
   const [zipLoading, setZipLoading] = useState(false);
 
@@ -248,6 +261,15 @@ export default function App() {
     setSection("mixer");
   };
 
+  const handleSendPhrasesToMixer = (lyrics: string, suggestedTitle?: string) => {
+    setIncomingMixerLyrics({
+      text: lyrics,
+      title: suggestedTitle,
+      version: Date.now(),
+    });
+    setSection("mixer");
+  };
+
   const handleAddMixedSongToStoryboard = (song: {
     title: string;
     lyrics: string;
@@ -393,11 +415,22 @@ export default function App() {
             />
           )}
 
+          {section === "phrases" && (
+            <PhraseStudioView
+              voices={voicesWithSamples}
+              sharedVocals={sharedVocals}
+              onSaveVocalClip={handleSaveVocalClip}
+              onSendPhrasesToMixer={handleSendPhrasesToMixer}
+              onExportChunksToStoryboard={handleExportChunksToStoryboard}
+            />
+          )}
+
           {section === "mixer" && (
             <SongMixerView
               voices={voicesWithSamples}
               sharedVocals={sharedVocals}
               initialVocalId={mixerVocalId}
+              incomingLyrics={incomingMixerLyrics}
               onSaveVocalClip={handleSaveVocalClip}
               onAddMixedSongToStoryboard={handleAddMixedSongToStoryboard}
             />

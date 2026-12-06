@@ -693,6 +693,179 @@ async function mixVocalWithBackingTrack(params: {
   }
 }
 
+interface DetectedAudioPhrase {
+  index: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  wavBase64?: string;
+}
+
+async function detectAndSplitAudioPhrases(params: {
+  audioBuffer: Buffer;
+  extHint: string;
+  noiseDb: number;
+  minSilenceSec: number;
+  minPhraseSec: number;
+  paddingSec: number;
+  includeClips: boolean;
+}): Promise<{
+  durationSec: number;
+  silenceCount: number;
+  phrases: DetectedAudioPhrase[];
+}> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "apsaravox-split-"));
+  const rawPath = path.join(tmpDir, `input${params.extHint || ".wav"}`);
+  const wav48kPath = path.join(tmpDir, "norm_48k.wav");
+
+  try {
+    fs.writeFileSync(rawPath, params.audioBuffer);
+    await execFileAsync(
+      "ffmpeg",
+      ["-y", "-i", rawPath, "-vn", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", wav48kPath],
+      { timeout: 60000 }
+    );
+
+    const totalDuration = await probeAudioDurationSec(wav48kPath);
+    if (totalDuration <= 0) {
+      throw new Error("មិនអាចអានប្រវែងឯកសារសំឡេងបានទេ។");
+    }
+
+    const noiseDb = Math.max(-55, Math.min(-10, params.noiseDb));
+    const minSilenceSec = Math.max(0.15, Math.min(2.5, params.minSilenceSec));
+    const minPhraseSec = Math.max(0.25, Math.min(3.0, params.minPhraseSec));
+    const paddingSec = Math.max(0, Math.min(0.25, params.paddingSec));
+
+    // Note: ffmpeg writes silencedetect logs to stderr; capture stderr cleanly
+    const { stderr } = await execFileAsync(
+      "ffmpeg",
+      [
+        "-i",
+        wav48kPath,
+        "-af",
+        `silencedetect=noise=${noiseDb}dB:d=${minSilenceSec}`,
+        "-f",
+        "null",
+        "-",
+      ],
+      { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }
+    );
+
+    const silences: Array<{ start: number; end: number }> = [];
+    let openStart: number | null = null;
+    for (const line of String(stderr || "").split(/\r?\n/)) {
+      const startMatch = line.match(/silence_start:\s*([0-9.+-]+)/);
+      if (startMatch) {
+        const val = Number.parseFloat(startMatch[1]);
+        if (Number.isFinite(val)) {
+          openStart = Math.max(0, val);
+        }
+        continue;
+      }
+      const endMatch = line.match(/silence_end:\s*([0-9.+-]+)/);
+      if (endMatch) {
+        const val = Number.parseFloat(endMatch[1]);
+        if (Number.isFinite(val)) {
+          const sStart = openStart ?? Math.max(0, val - minSilenceSec);
+          silences.push({ start: sStart, end: Math.min(totalDuration, val) });
+          openStart = null;
+        }
+      }
+    }
+    if (openStart !== null && openStart < totalDuration) {
+      silences.push({ start: openStart, end: totalDuration });
+    }
+
+    // Derive active non-silent phrase intervals
+    const rawIntervals: Array<{ start: number; end: number }> = [];
+    let cursor = 0;
+    for (const s of silences) {
+      if (s.start > cursor) {
+        rawIntervals.push({ start: cursor, end: s.start });
+      }
+      cursor = Math.max(cursor, s.end);
+    }
+    if (cursor < totalDuration) {
+      rawIntervals.push({ start: cursor, end: totalDuration });
+    }
+
+    // Filter out tiny clicks and apply gentle padding
+    let mergedIntervals: Array<{ start: number; end: number }> = [];
+    for (const seg of rawIntervals) {
+      const dur = seg.end - seg.start;
+      if (dur < minPhraseSec) continue;
+      const paddedStart = Math.max(0, seg.start - paddingSec);
+      const paddedEnd = Math.min(totalDuration, seg.end + paddingSec);
+      const prev = mergedIntervals[mergedIntervals.length - 1];
+      if (prev && paddedStart - prev.end < 0.08) {
+        prev.end = Math.max(prev.end, paddedEnd);
+      } else {
+        mergedIntervals.push({ start: paddedStart, end: paddedEnd });
+      }
+    }
+
+    if (mergedIntervals.length === 0) {
+      mergedIntervals = [{ start: 0, end: totalDuration }];
+    }
+
+    // Cap exported inline WAV clips at 45 segments to keep HTTP response crisp
+    const phrases: DetectedAudioPhrase[] = [];
+    const maxClipCount = 45;
+    for (let i = 0; i < mergedIntervals.length; i++) {
+      const seg = mergedIntervals[i];
+      const startSec = Number(seg.start.toFixed(2));
+      const endSec = Number(seg.end.toFixed(2));
+      const durationSec = Number(Math.max(0.1, endSec - startSec).toFixed(2));
+      let wavBase64: string | undefined;
+
+      if (params.includeClips && i < maxClipCount) {
+        const clipPath = path.join(tmpDir, `phrase_${i}.wav`);
+        await execFileAsync(
+          "ffmpeg",
+          [
+            "-y",
+            "-ss",
+            startSec.toFixed(3),
+            "-to",
+            endSec.toFixed(3),
+            "-i",
+            wav48kPath,
+            "-af",
+            "afade=t=in:st=0:d=0.015",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            clipPath,
+          ],
+          { timeout: 25000 }
+        );
+        if (fs.existsSync(clipPath)) {
+          wavBase64 = fs.readFileSync(clipPath).toString("base64");
+        }
+      }
+
+      phrases.push({
+        index: i + 1,
+        startSec,
+        endSec,
+        durationSec,
+        wavBase64,
+      });
+    }
+
+    return {
+      durationSec: Number(totalDuration.toFixed(2)),
+      silenceCount: silences.length,
+      phrases,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function callVoxCpm2Primary(params: {
   text: string;
   controlInstruction: string;
@@ -1042,7 +1215,7 @@ async function createApp() {
   const jsonDefault = express.json({ limit: "8mb" });
   const jsonLargeAudio = express.json({ limit: "120mb" });
   app.use((req, res, next) => {
-    if (req.path === "/api/audio/mix") {
+    if (req.path === "/api/audio/mix" || req.path === "/api/audio/split-phrases") {
       return jsonLargeAudio(req, res, next);
     }
     return jsonDefault(req, res, next);
@@ -2367,6 +2540,54 @@ async function createApp() {
       }
     }
   );
+
+  app.post("/api/audio/split-phrases", async (req, res) => {
+    const {
+      audioBase64,
+      filename = "audio.wav",
+      noiseDb = -30,
+      minSilenceSec = 0.35,
+      minPhraseSec = 0.6,
+      paddingSec = 0.08,
+      includeClips = true,
+    } = req.body ?? {};
+
+    if (typeof audioBase64 !== "string" || !audioBase64.trim()) {
+      res.status(400).json({ error: "សូមបញ្ចូលឯកសារសំឡេង ដើម្បីវិភាគ និងបំបែកតាមឃ្លា។" });
+      return;
+    }
+
+    const cleaned = audioBase64.replace(/^data:[^;]+;base64,/, "").trim();
+    const audioBuffer = Buffer.from(cleaned, "base64");
+    if (audioBuffer.length <= 44) {
+      res.status(400).json({ error: "ឯកសារសំឡេងមិនត្រឹមត្រូវ ឬទទេ។" });
+      return;
+    }
+
+    const rawExt = path.extname(String(filename || "audio.wav")).toLowerCase();
+    const extHint = /^\.[a-z0-9]{2,5}$/.test(rawExt) ? rawExt : ".wav";
+
+    try {
+      const result = await detectAndSplitAudioPhrases({
+        audioBuffer,
+        extHint,
+        noiseDb: Number.isFinite(Number(noiseDb)) ? Number(noiseDb) : -30,
+        minSilenceSec: Number.isFinite(Number(minSilenceSec)) ? Number(minSilenceSec) : 0.35,
+        minPhraseSec: Number.isFinite(Number(minPhraseSec)) ? Number(minPhraseSec) : 0.6,
+        paddingSec: Number.isFinite(Number(paddingSec)) ? Number(paddingSec) : 0.08,
+        includeClips: Boolean(includeClips),
+      });
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : "មិនអាចវិភាគ និងបំបែកឃ្លាសំឡេងបានទេ។",
+      });
+    }
+  });
 
   app.post("/api/music/generate", async (req, res) => {
     const {

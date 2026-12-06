@@ -659,4 +659,88 @@ export async function generateMusicTrack(
   };
 }
 
+export interface DetectedAudioPhraseClient {
+  index: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  audioUrl?: string;
+}
+
+export interface AudioPhraseSplitResult {
+  durationSec: number;
+  silenceCount: number;
+  phrases: DetectedAudioPhraseClient[];
+}
+
+export async function splitAudioIntoPhrases(params: {
+  file: Blob;
+  filename: string;
+  noiseDb?: number;
+  minSilenceSec?: number;
+  minPhraseSec?: number;
+  paddingSec?: number;
+}): Promise<AudioPhraseSplitResult> {
+  const audioBase64 = await blobToBase64(params.file);
+  const res = await fetch("/api/audio/split-phrases", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      audioBase64,
+      filename: params.filename,
+      noiseDb: params.noiseDb ?? -30,
+      minSilenceSec: params.minSilenceSec ?? 0.35,
+      minPhraseSec: params.minPhraseSec ?? 0.6,
+      paddingSec: params.paddingSec ?? 0.08,
+      includeClips: true,
+    }),
+  });
+
+  const body = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    durationSec?: number;
+    silenceCount?: number;
+    phrases?: Array<{
+      index: number;
+      startSec: number;
+      endSec: number;
+      durationSec: number;
+      wavBase64?: string;
+    }>;
+  };
+
+  if (!res.ok || !Array.isArray(body.phrases)) {
+    throw new Error(
+      body.error || `Failed splitting audio into phrases (HTTP ${res.status})`
+    );
+  }
+
+  const phrases: DetectedAudioPhraseClient[] = body.phrases.map((p) => {
+    let audioUrl: string | undefined;
+    if (p.wavBase64) {
+      const binary = atob(p.wavBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: "audio/wav" });
+      audioUrl = URL.createObjectURL(blob);
+    }
+    return {
+      index: p.index,
+      startSec: p.startSec,
+      endSec: p.endSec,
+      durationSec: p.durationSec,
+      audioUrl,
+    };
+  });
+
+  return {
+    durationSec: body.durationSec ?? 0,
+    silenceCount: body.silenceCount ?? 0,
+    phrases,
+  };
+}
+
+
 

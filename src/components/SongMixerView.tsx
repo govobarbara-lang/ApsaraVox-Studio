@@ -72,6 +72,11 @@ interface SongMixerViewProps {
   voices: ApsaraVoice[];
   sharedVocals: SessionVocalClip[];
   initialVocalId?: string | null;
+  incomingLyrics?: {
+    text: string;
+    title?: string;
+    version: number;
+  } | null;
   onSaveVocalClip: (clip: SessionVocalClip) => void;
   onAddMixedSongToStoryboard?: (song: {
     title: string;
@@ -158,6 +163,7 @@ export const SongMixerView: React.FC<SongMixerViewProps> = ({
   voices,
   sharedVocals,
   initialVocalId,
+  incomingLyrics,
   onSaveVocalClip,
   onAddMixedSongToStoryboard,
 }) => {
@@ -350,6 +356,17 @@ export const SongMixerView: React.FC<SongMixerViewProps> = ({
       setSelectedLibraryId(allVocalOptions[0].id);
     }
   }, [allVocalOptions, selectedLibraryId]);
+
+  useEffect(() => {
+    if (incomingLyrics && incomingLyrics.text.trim()) {
+      setVocalSource("generate");
+      setLyrics(incomingLyrics.text);
+      if (incomingLyrics.title?.trim()) {
+        setCustomSongTitle(incomingLyrics.title.trim());
+      }
+      setAutoLyricSyncNote("បាននាំចូលឃ្លាចម្រៀងពីកម្មវិធី ស្តាប់ & បំបែកឃ្លា ដោយស្វ័យប្រវត្តិ");
+    }
+  }, [incomingLyrics]);
 
   const selectedLibraryClip = useMemo(
     () =>
